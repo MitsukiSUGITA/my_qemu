@@ -240,6 +240,49 @@ volatile int g_prefetch_completed_count = 0;    // 完了したスレッド数
 static uint8_t  *g_restore_outcome = NULL;
 static uint32_t *g_restore_crc     = NULL;
 
+/*
+ * ゲスト物理アドレス(GPA)と pc.ram 内の RAM オフセットの対応(i440fx、RAM が 3GB を超える場合)。
+ * GPA 3GB〜4GB は PCI ホール(RAM が無い)。RAM オフセット 3GB 以上は GPA 4GB 以上に対応する。
+ */
+#define MONGO_PCI_HOLE_START 0xC0000000ULL    /* 3GB */
+#define MONGO_PCI_HOLE_END   0x100000000ULL   /* 4GB */
+#define MONGO_PCI_HOLE_SIZE  (MONGO_PCI_HOLE_END - MONGO_PCI_HOLE_START)   /* 1GB */
+
+/* GPFN → RAM オフセットの結果。弾いた理由を呼び出し側が数えられるようにする */
+typedef enum {
+    MONGO_GPFN_OK,              /* 直せた */
+    MONGO_GPFN_PCI_HOLE,        /* GPA が PCI ホールの中(RAM が無い) */
+    MONGO_GPFN_OUT_OF_RANGE,    /* pc.ram のページ数を超える */
+} MongoGpfnResult;
+
+/* GPFN を pc.ram 内の RAM オフセットに直す。npages は pc.ram のページ数 */
+static MongoGpfnResult mongo_gpfn_to_ram_offset(uint64_t gpfn, uint64_t npages,
+                                                ram_addr_t *ram_offset)
+{
+    uint64_t gpa = gpfn << TARGET_PAGE_BITS;
+
+    if (gpa >= MONGO_PCI_HOLE_START && gpa < MONGO_PCI_HOLE_END) {
+        return MONGO_GPFN_PCI_HOLE;
+    }
+    /* GPA 4GB 以上は、ホールの大きさだけ下げると RAM オフセットになる */
+    *ram_offset = (gpa >= MONGO_PCI_HOLE_END) ? gpa - MONGO_PCI_HOLE_SIZE : gpa;
+    if ((*ram_offset >> TARGET_PAGE_BITS) >= npages) {
+        return MONGO_GPFN_OUT_OF_RANGE;
+    }
+    return MONGO_GPFN_OK;
+}
+
+/* pc.ram 内の RAM オフセットを GPFN に直す(この向きは必ず直せる) */
+static uint64_t mongo_ram_offset_to_gpfn(ram_addr_t ram_offset)
+{
+    /* RAM オフセット 3GB 以上は、ホールの大きさだけ上げると GPA になる */
+    uint64_t gpa = (ram_offset >= MONGO_PCI_HOLE_START) ?
+                   ram_offset + MONGO_PCI_HOLE_SIZE : ram_offset;
+
+    return gpa >> TARGET_PAGE_BITS;
+}
+
+
 /* VM の再開(ダウンタイム)を遅らせないよう、別スレッドから呼ぶ */
 static void *mongo_dump_restore_results(void *opaque)
 {
@@ -271,9 +314,8 @@ static uint64_t lookup_lba_by_ram_offset(RAMBlock *block, ram_addr_t offset)
     if (!g_lba_map_table.entries || g_lba_map_table.entry_num == 0) return 0;
     if (strcmp(block->idstr, "pc.ram") != 0) return 0;
 
-    // 1. RAMオフセットからPCIホール(3GB~4GB)を考慮してゲスト物理アドレス(GPA)とGPFNを逆算
-    uint64_t gpa = offset + (offset >= 0xC0000000 ? 0x40000000 : 0);
-    uint64_t target_gpfn = gpa >> TARGET_PAGE_BITS;
+    // 1. RAMオフセットから GPFN を求める
+    uint64_t target_gpfn = mongo_ram_offset_to_gpfn(offset);
 
     // 完全一致検索 (1:1マッピング)
     for (uint32_t i = 0; i < g_lba_map_table.entry_num; i++) {
@@ -1236,10 +1278,7 @@ static uint64_t physical_memory_sync_dirty_bitmap(RAMBlock *rb,
                         tmp &= tmp - 1;
 
                         uint64_t ram_offset = ((uint64_t)k * BITS_PER_LONG + b) << TARGET_PAGE_BITS;
-                        // GPAの逆算は consume_skipbitmap_token() と同一にする
-                        uint64_t gpa = ram_offset +
-                            (ram_offset >= 0xC0000000 ? 0x40000000 : 0);
-                        uint64_t gpfn = gpa >> TARGET_PAGE_BITS;
+                        uint64_t gpfn = mongo_ram_offset_to_gpfn(ram_offset);
                         if (gpfn >= (mongo_bitmap_size * 8)) {
                             continue;
                         }
@@ -2496,9 +2535,8 @@ bool consume_skipbitmap_token(RAMBlock *block, uint64_t ram_offset)
     // 共有ビットマップ未初期化、またはメインメモリ("pc.ram")以外はスキップ対象外
     if (!mongo_shared_bitmap || strcmp(block->idstr, "pc.ram") != 0) return false;
 
-    // RAMオフセットからPCIホール(3GB~4GB)を考慮してゲスト物理アドレス(GPA)を逆算
-    uint64_t gpa = ram_offset + (ram_offset >= 0xC0000000 ? 0x40000000 : 0);
-    uint64_t gpfn = gpa >> TARGET_PAGE_BITS;
+    // RAMオフセットから GPFN を求める(PCIホール(3GB~4GB)の分をずらす)
+    uint64_t gpfn = mongo_ram_offset_to_gpfn(ram_offset);
 
     // GPFNがビットマップの管理範囲外ならスキップしない
     if (gpfn >= (mongo_bitmap_size * 8)) return false;
@@ -3583,21 +3621,24 @@ static void mongo_snapshot_skip_candidates(void)
             }
             in_bitmap++;
 
-            uint64_t gpa = ((uint64_t)byte * 8 + bit) << TARGET_PAGE_BITS;
-            if (gpa >= 0xC0000000ULL && gpa < 0x100000000ULL) {
-                rejected_hole++;
-                continue;
-            }
-            uint64_t ram_offset = (gpa >= 0x100000000ULL) ? gpa - 0x40000000ULL : gpa;
-            uint64_t page = ram_offset >> TARGET_PAGE_BITS;
-            if (page >= mongo_track_npages) {
-                rejected_range++;
-                continue;
-            }
+            uint64_t gpfn = (uint64_t)byte * 8 + bit;   /* ビットの番号が GPFN */
+            ram_addr_t ram_offset;
+            uint64_t page;
 
-            mongo_sig1_hash[page]  = mongo_page_crc((const uint8_t *)block->host + ram_offset);
-            mongo_skip_state[page] = MONGO_SKIP_CANDIDATE;
-            accepted++;
+            switch (mongo_gpfn_to_ram_offset(gpfn, mongo_track_npages, &ram_offset)) {
+            case MONGO_GPFN_OK:
+                page = ram_offset >> TARGET_PAGE_BITS;
+                mongo_sig1_hash[page]  = mongo_page_crc((const uint8_t *)block->host + ram_offset);
+                mongo_skip_state[page] = MONGO_SKIP_CANDIDATE;
+                accepted++;
+                break;
+            case MONGO_GPFN_PCI_HOLE:
+                rejected_hole++;
+                break;
+            case MONGO_GPFN_OUT_OF_RANGE:
+                rejected_range++;
+                break;
+            }
         }
     }
 
@@ -4133,7 +4174,7 @@ void output_migration_experiment_results(void)
                 continue;   /* スキップしていないページは出さない */
             }
             uint64_t off  = p << TARGET_PAGE_BITS;
-            uint64_t gpfn = (off + (off >= 0xC0000000ULL ? 0x40000000ULL : 0)) >> TARGET_PAGE_BITS;
+            uint64_t gpfn = mongo_ram_offset_to_gpfn(off);
             fprintf(dump, "%" PRIu64 ",%u,%08x,%s\n", gpfn, mongo_skip_state[p],
                     mongo_sig1_hash[p], mongo_crc_hw ? "hw" : "sw");
         }
@@ -4152,7 +4193,7 @@ void output_migration_experiment_results(void)
         for (uint64_t p = 0; p < mongo_track_npages && shown < 10; p++) {
             if (mongo_skip_state[p] == MONGO_SKIP_UNSAFE) {
                 uint64_t off = p << TARGET_PAGE_BITS;
-                uint64_t gpa = off + (off >= 0xC0000000ULL ? 0x40000000ULL : 0);
+                uint64_t gpa = mongo_ram_offset_to_gpfn(off) << TARGET_PAGE_BITS;
                 printf(" page=0x%" PRIx64 "(gpa=0x%" PRIx64 ")", p, gpa);
                 shown++;
             }
@@ -5216,16 +5257,18 @@ static void mongo_prefetch_co_entry(void *opaque)
         // 1回目のチェック：既にネットワークから届いているページを調べる。全部届いていれば読まない
         uint32_t pending = 0;
         for (uint32_t k = 0; k < n; k++) {
-            uint64_t gpa = entries[i + k].gpfn << TARGET_PAGE_BITS;
-            ram_offset[k] = (gpa >= 0x100000000ULL) ? (gpa - 0x40000000ULL) : gpa;
-            page_idx[k] = ram_offset[k] >> TARGET_PAGE_BITS;
-            if (page_idx[k] >= g_mongo_page_count) {
-                // pc.ram の外を指す行(本来ありえない)は書き込まない
+            ram_addr_t off;
+            if (mongo_gpfn_to_ram_offset(entries[i + k].gpfn, g_mongo_page_count, &off) != MONGO_GPFN_OK) {
+                // pc.ram の外や RAM の無い範囲を指す行(本来ありえない)は書き込まない
                 fprintf(stderr, "[PREFETCH-WARN] gpfn out of pc.ram: %" PRIu64 "\n",
                         (uint64_t)entries[i + k].gpfn);
+                ram_offset[k] = 0;
+                page_idx[k] = 0;
                 already[k] = true;
                 continue;
             }
+            ram_offset[k] = off;
+            page_idx[k] = off >> TARGET_PAGE_BITS;
             already[k] = g_mongo_page_received[page_idx[k]];
             if (already[k]) {
                 if (g_restore_outcome) {
