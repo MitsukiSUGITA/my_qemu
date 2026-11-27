@@ -224,8 +224,23 @@ typedef struct {
 static LbaMapTable g_lba_map_table = {0, NULL};
 
 volatile uint8_t *g_mongo_page_received = NULL; // ネットワーク受信保護マップ
+static RAMBlock *g_mongo_ram_block = NULL;     // 状態の配列が表す RAMBlock (pc.ram)
+static uint64_t  g_mongo_page_count = 0;       // 状態の配列の要素数 = pc.ram のページ数
 volatile int g_prefetch_completed_count = 0;    // 完了したスレッド数
 #define PREFETCH_THREADS 16                     // 16並列でディスクを叩く
+QEMU_BUILD_BUG_ON(PREFETCH_THREADS != MONGO_PROGRESS_POS_NUM);   /* 進み具合の報告の位置の数(migration.h)と合わせる */
+
+/*
+ * 復元の肩代わり: 各塊の、移送先が次に復元する行(表の行番号)。進み具合の報告で移送元に送る。
+ * mongo_prefetch_co_entry が書き、mongo_progress_timer_cb が読む(どちらもメインループのスレッドなので、ロックは要らない)
+ */
+static uint32_t g_mongo_restore_pos[PREFETCH_THREADS];
+#define MONGO_PROGRESS_INTERVAL_MS  100   /* 進み具合の報告の間隔(ミリ秒) */
+/* 進み具合の報告のタイマー(QEMU_CLOCK_REALTIME = mongo_mono_ms() と同じ時計)。
+ * launch_mongo_prefetch_thread が作り、mongo_progress_timer_stop が消す。NULL = 動いていない */
+static QEMUTimer *g_mongo_progress_timer = NULL;
+/* 本体は mongo_prefetch_co_entry の後ろ。それより前の wait_for_mongo_migration_action から呼ぶので、先に宣言する */
+static void mongo_progress_timer_stop(bool send_last);
 
 /* --- 復元の計測 (診断用。復元の動作そのものは変えない) ---
  * エントリごとに「どうなったか」と「ディスクから読んだ内容の CRC」を記録し、
@@ -237,6 +252,68 @@ volatile int g_prefetch_completed_count = 0;    // 完了したスレッド数
 #define RESTORE_WRITTEN    4   /* ディスクの内容をゲストのメモリに書き込んだ */
 static uint8_t  *g_restore_outcome = NULL;
 static uint32_t *g_restore_crc     = NULL;
+
+/*
+ * ゲスト物理アドレス(GPA)と pc.ram 内の RAM オフセットの対応(i440fx、RAM が 3GB を超える場合)。
+ * GPA 3GB〜4GB は PCI ホール(RAM が無い)。RAM オフセット 3GB 以上は GPA 4GB 以上に対応する。
+ */
+#define MONGO_PCI_HOLE_START 0xC0000000ULL    /* 3GB */
+#define MONGO_PCI_HOLE_END   0x100000000ULL   /* 4GB */
+#define MONGO_PCI_HOLE_SIZE  (MONGO_PCI_HOLE_END - MONGO_PCI_HOLE_START)   /* 1GB */
+
+/* Bs の既定値(バイト/秒)。/tmp/mongo_restore_bps が無いときに使う(ストレージ側が 1 Gbps の環境で測った 0.107〜0.108 GiB/s) */
+#define MONGO_RESTORE_BPS_DEFAULT (0.1 * 1024 * 1024 * 1024)
+
+/* 量を式で決めるとき、これより少ない量は回さない(区切りのたびに少しずつ回して、ビットを立てる処理が細かく続かないように) */
+#define MONGO_OFFLOAD_MIN_ROWS 256
+/* 進み具合の報告から Bs を求めるときの、2 つの報告の間の最小の長さ(移送先の時計のミリ秒)。
+ * 報告 1 回分(100 ms)の差では、移送先のメインスレッドの遅れで値が揺れすぎるので、これ以上空けてから求める */
+#define MONGO_BS_WINDOW_MS 1000
+
+/*
+ * 単調な時計(ミリ秒)。1 つのプロセスの中の間隔や制御に使う(時刻合わせで飛ばない)。
+ * QEMU_CLOCK_REALTIME は名前に反して単調な時計(日付つきの時刻ではない)ので、意味の分かる名前をかぶせる。
+ * 値を入れる変数は名前の最後を _mono_ms にする。
+ */
+static inline int64_t mongo_mono_ms(void)
+{
+    return qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+}
+
+/* GPFN → RAM オフセットの結果。弾いた理由を呼び出し側が数えられるようにする */
+typedef enum {
+    MONGO_GPFN_OK,              /* 直せた */
+    MONGO_GPFN_PCI_HOLE,        /* GPA が PCI ホールの中(RAM が無い) */
+    MONGO_GPFN_OUT_OF_RANGE,    /* pc.ram のページ数を超える */
+} MongoGpfnResult;
+
+/* GPFN を pc.ram 内の RAM オフセットに直す。npages は pc.ram のページ数 */
+static MongoGpfnResult mongo_gpfn_to_ram_offset(uint64_t gpfn, uint64_t npages,
+                                                ram_addr_t *ram_offset)
+{
+    uint64_t gpa = gpfn << TARGET_PAGE_BITS;
+
+    if (gpa >= MONGO_PCI_HOLE_START && gpa < MONGO_PCI_HOLE_END) {
+        return MONGO_GPFN_PCI_HOLE;
+    }
+    /* GPA 4GB 以上は、ホールの大きさだけ下げると RAM オフセットになる */
+    *ram_offset = (gpa >= MONGO_PCI_HOLE_END) ? gpa - MONGO_PCI_HOLE_SIZE : gpa;
+    if ((*ram_offset >> TARGET_PAGE_BITS) >= npages) {
+        return MONGO_GPFN_OUT_OF_RANGE;
+    }
+    return MONGO_GPFN_OK;
+}
+
+/* pc.ram 内の RAM オフセットを GPFN に直す(この向きは必ず直せる) */
+static uint64_t mongo_ram_offset_to_gpfn(ram_addr_t ram_offset)
+{
+    /* RAM オフセット 3GB 以上は、ホールの大きさだけ上げると GPA になる */
+    uint64_t gpa = (ram_offset >= MONGO_PCI_HOLE_START) ?
+                   ram_offset + MONGO_PCI_HOLE_SIZE : ram_offset;
+
+    return gpa >> TARGET_PAGE_BITS;
+}
+
 
 /* VM の再開(ダウンタイム)を遅らせないよう、別スレッドから呼ぶ */
 static void *mongo_dump_restore_results(void *opaque)
@@ -259,6 +336,7 @@ typedef struct {
     BlockBackend *blk;
     uint32_t start_idx;
     uint32_t end_idx;
+    uint32_t chunk_num;   /* 塊の番号(0 〜 PREFETCH_THREADS-1)。g_mongo_restore_pos の添字 */
 } PrefetchCoArgs;
 
 
@@ -269,9 +347,8 @@ static uint64_t lookup_lba_by_ram_offset(RAMBlock *block, ram_addr_t offset)
     if (!g_lba_map_table.entries || g_lba_map_table.entry_num == 0) return 0;
     if (strcmp(block->idstr, "pc.ram") != 0) return 0;
 
-    // 1. RAMオフセットからPCIホール(3GB~4GB)を考慮してゲスト物理アドレス(GPA)とGPFNを逆算
-    uint64_t gpa = offset + (offset >= 0xC0000000 ? 0x40000000 : 0);
-    uint64_t target_gpfn = gpa >> TARGET_PAGE_BITS;
+    // 1. RAMオフセットから GPFN を求める
+    uint64_t target_gpfn = mongo_ram_offset_to_gpfn(offset);
 
     // 完全一致検索 (1:1マッピング)
     for (uint32_t i = 0; i < g_lba_map_table.entry_num; i++) {
@@ -283,10 +360,12 @@ static uint64_t lookup_lba_by_ram_offset(RAMBlock *block, ram_addr_t offset)
 }
 */
 
-static void acquire_network_page_lock(ram_addr_t addr) {
-    if (!g_mongo_page_received) return;
-    
+static void acquire_network_page_lock(RAMBlock *block, ram_addr_t addr) {
+    // 状態の配列は pc.ram のページだけを表す(ほかの RAMBlock のページは対象外)
+    if (!g_mongo_page_received || block != g_mongo_ram_block) return;
+
     uint64_t page_idx = addr >> TARGET_PAGE_BITS;
+    if (page_idx >= g_mongo_page_count) return;
     uint8_t expected;
     
     // CPUのハードウェア命令を使ってアトミックに状態を遷移させる
@@ -679,6 +758,42 @@ struct RAMState {
     /* MongoDB ライブ移送用のメタデータ状態 */
     uint8_t *mongo_meta;
     size_t mongo_meta_size;
+    /*
+     * 割合を指定するとき(/tmp/mongo_skip_fraction が数値): 表の行のうち、移送元から送らずスキップのままにする割合(0〜1)。
+     * 1.0 = 肩代わりしない(全部を移送先が復元)。mongo_load_skip_fraction() で設定する。
+     */
+    double mongo_skip_fraction;
+    /*
+     * 復元の肩代わり: 表を移送先と同じ規則で PREFETCH_THREADS 個の塊に分け、
+     * 各塊の後ろから移送元が普通のページとして送る。mongo_offload_init() で設定する。
+     */
+    /* 表の行数。表が届かない・大きさが合わないときは 0(肩代わりしない) */
+    uint32_t mongo_entry_num;
+    /* 行の先頭(mongo_meta + 4 を指すだけ。別に確保していないので free しない) */
+    LbaMapEntry *mongo_entries;
+    /* 塊 i の範囲 [start, end)。移送先と同じ規則で決め、移送中は変えない */
+    uint32_t mongo_chunk_start[PREFETCH_THREADS];
+    uint32_t mongo_chunk_end[PREFETCH_THREADS];
+    /* 塊 i のうち、この位置から end までは移送元が送る(最初は end と同じ = まだ回していない) */
+    uint32_t mongo_offload_start[PREFETCH_THREADS];
+    /* 割合を指定するとき: もう回したか(ram_state_pending_exact から 1 回だけ回すための印) */
+    bool mongo_offload_done;
+    /*
+     * 復元の肩代わりの量を、区切りのたびに式で決める(mongo_offload_round)。
+     * /tmp/mongo_skip_fraction が "auto" のとき true(数値なら、その割合を 1 回だけ回す)。
+     */
+    bool mongo_offload_auto;
+    /* 表を送った時刻(mongo_mono_ms())。報告が届く前に、移送先の復元の進み具合を推定する起点。0 = まだ送っていない */
+    int64_t mongo_table_sent_mono_ms;
+    /* Bs: 移送先の復元の速さ(バイト/秒) */
+    double mongo_restore_bps;
+    /*
+     * 進み具合の報告から Bs を求めるための起点(mongo_update_restore_bps だけが読み書きする)。
+     * 起点の報告と今の報告の差(位置の合計の差 ÷ 移送先の時刻の差)から Bs を求め、求めるたびに起点を今の報告にする
+     */
+    uint64_t mongo_bs_base_rows;          /* 起点の報告の、各塊の位置の合計(mongo_offload_start で頭打ちにしたもの) */
+    int64_t mongo_bs_base_dst_mono_ms;    /* 起点の報告を送った時の移送先の時刻(移送先の時計)。0 = 起点がまだ無い */
+    double mongo_bs_measured_bps;         /* 報告から求めた Bs(バイト/秒)。0 = まだ求めていない(その間は mongo_restore_bps を使う) */
 };
 typedef struct RAMState RAMState;
 
@@ -1232,10 +1347,7 @@ static uint64_t physical_memory_sync_dirty_bitmap(RAMBlock *rb,
                         tmp &= tmp - 1;
 
                         uint64_t ram_offset = ((uint64_t)k * BITS_PER_LONG + b) << TARGET_PAGE_BITS;
-                        // GPAの逆算は consume_skipbitmap_token() と同一にする
-                        uint64_t gpa = ram_offset +
-                            (ram_offset >= 0xC0000000 ? 0x40000000 : 0);
-                        uint64_t gpfn = gpa >> TARGET_PAGE_BITS;
+                        uint64_t gpfn = mongo_ram_offset_to_gpfn(ram_offset);
                         if (gpfn >= (mongo_bitmap_size * 8)) {
                             continue;
                         }
@@ -2492,9 +2604,8 @@ bool consume_skipbitmap_token(RAMBlock *block, uint64_t ram_offset)
     // 共有ビットマップ未初期化、またはメインメモリ("pc.ram")以外はスキップ対象外
     if (!mongo_shared_bitmap || strcmp(block->idstr, "pc.ram") != 0) return false;
 
-    // RAMオフセットからPCIホール(3GB~4GB)を考慮してゲスト物理アドレス(GPA)を逆算
-    uint64_t gpa = ram_offset + (ram_offset >= 0xC0000000 ? 0x40000000 : 0);
-    uint64_t gpfn = gpa >> TARGET_PAGE_BITS;
+    // RAMオフセットから GPFN を求める(PCIホール(3GB~4GB)の分をずらす)
+    uint64_t gpfn = mongo_ram_offset_to_gpfn(ram_offset);
 
     // GPFNがビットマップの管理範囲外ならスキップしない
     if (gpfn >= (mongo_bitmap_size * 8)) return false;
@@ -2518,7 +2629,8 @@ bool consume_skipbitmap_token(RAMBlock *block, uint64_t ram_offset)
  * 不一致なら「申告後に書き換えられたページをスキップした」ことになり、
  * 移送先は古いディスク内容を復元してしまうため危険。
  */
-static void mongo_record_skip(RAMBlock *block, unsigned long page)
+/* 従来手法のビルド(ENABLE_MONGO_SYNC_EXPERIMENT=0)では呼ばれないため G_GNUC_UNUSED */
+static void G_GNUC_UNUSED mongo_record_skip(RAMBlock *block, unsigned long page)
 {
     /* ここで弾いたスキップは Safe/Unsafe のどちらにも数えられないため、
      * 完了時の「Unmeasured Skips」に必ず現れる(黙って消えない)。 */
@@ -2554,7 +2666,8 @@ static void mongo_record_skip(RAMBlock *block, unsigned long page)
  * 送り直されていれば移送先ではネットワーク受信が優先されるため結果的に無害。
  * 最後まで送り直されなかったページが「確定した破損」になる。
  */
-static void mongo_record_resend(RAMBlock *block, unsigned long page)
+/* 従来手法のビルド(ENABLE_MONGO_SYNC_EXPERIMENT=0)では呼ばれないため G_GNUC_UNUSED */
+static void G_GNUC_UNUSED mongo_record_resend(RAMBlock *block, unsigned long page)
 {
     if (strcmp(block->idstr, "pc.ram") != 0 ||
         !mongo_skip_state || page >= mongo_track_npages) {
@@ -2869,6 +2982,14 @@ static void ram_save_cleanup(void *opaque)
         munmap(mongo_shared_bitmap, mongo_bitmap_size);
         mongo_shared_bitmap = NULL;
         fprintf(stderr, "[MIG-INFO] mongo_bitmap unmapped.\n");
+    }
+    if (*rsp != NULL) {
+        free((*rsp)->mongo_meta);
+        (*rsp)->mongo_meta = NULL;
+        (*rsp)->mongo_meta_size = 0;
+        /* mongo_entries は mongo_meta の中を指しているので一緒に無効にする */
+        (*rsp)->mongo_entries = NULL;
+        (*rsp)->mongo_entry_num = 0;
     }
 #endif
 
@@ -3577,21 +3698,24 @@ static void mongo_snapshot_skip_candidates(void)
             }
             in_bitmap++;
 
-            uint64_t gpa = ((uint64_t)byte * 8 + bit) << TARGET_PAGE_BITS;
-            if (gpa >= 0xC0000000ULL && gpa < 0x100000000ULL) {
-                rejected_hole++;
-                continue;
-            }
-            uint64_t ram_offset = (gpa >= 0x100000000ULL) ? gpa - 0x40000000ULL : gpa;
-            uint64_t page = ram_offset >> TARGET_PAGE_BITS;
-            if (page >= mongo_track_npages) {
-                rejected_range++;
-                continue;
-            }
+            uint64_t gpfn = (uint64_t)byte * 8 + bit;   /* ビットの番号が GPFN */
+            ram_addr_t ram_offset;
+            uint64_t page;
 
-            mongo_sig1_hash[page]  = mongo_page_crc((const uint8_t *)block->host + ram_offset);
-            mongo_skip_state[page] = MONGO_SKIP_CANDIDATE;
-            accepted++;
+            switch (mongo_gpfn_to_ram_offset(gpfn, mongo_track_npages, &ram_offset)) {
+            case MONGO_GPFN_OK:
+                page = ram_offset >> TARGET_PAGE_BITS;
+                mongo_sig1_hash[page]  = mongo_page_crc((const uint8_t *)block->host + ram_offset);
+                mongo_skip_state[page] = MONGO_SKIP_CANDIDATE;
+                accepted++;
+                break;
+            case MONGO_GPFN_PCI_HOLE:
+                rejected_hole++;
+                break;
+            case MONGO_GPFN_OUT_OF_RANGE:
+                rejected_range++;
+                break;
+            }
         }
     }
 
@@ -3614,6 +3738,8 @@ void wait_for_mongo_migration_action(int flag)
     mongo_command_flag = flag; // ゲストのポーリング用フラグ(1:収集, 2:退避, 3:再開)をセット
 
     if (flag == 3) {
+        /* 移送はもう終わったので、進み具合の報告を止める(このあと return path は閉じられる) */
+        mongo_progress_timer_stop(false);
         // 16個のコルーチンが全て終わるまで待機
         while (g_prefetch_completed_count < PREFETCH_THREADS) {
             aio_poll(qemu_get_aio_context(), true);
@@ -3750,6 +3876,398 @@ void mmap_shared_bitmap(void)
         fprintf(stderr, "[MIG-INFO] mongo_bitmap mapped and ZERO-CLEARED for Zero-Copy skip.\n");    }
 }
 
+#if ENABLE_MONGO_SYNC_EXPERIMENT
+/*
+ * /tmp/mongo_restore_bps から Bs(移送先の復元の速さ、バイト/秒)を読む。移送の開始時に 1 回だけ呼ぶ。
+ * 進み具合の報告から Bs を求めるまで(報告が届かないときはずっと)使う。ビルドし直さずに環境に合わせた値を入れるため。
+ * ファイルが無い・数値として読めない・正の有限の値でないときは MONGO_RESTORE_BPS_DEFAULT にする。
+ */
+static void mongo_load_restore_bps(RAMState *rs)
+{
+    FILE *fp = fopen("/tmp/mongo_restore_bps", "r");
+    const char *source = "file";
+    char word[32];     /* ファイルの最初の語(数値) */
+    char *end;         /* strtod が読み終えた位置(数値として読めたかの確かめ) */
+    double val;
+
+    rs->mongo_restore_bps = MONGO_RESTORE_BPS_DEFAULT;
+    if (!fp) {
+        source = "default (no file)";
+    } else {
+        if (fscanf(fp, "%31s", word) != 1) {
+            source = "default (parse error)";
+        } else {
+            val = strtod(word, &end);
+            if (*end != '\0') {
+                source = "default (parse error)";
+            } else if (!(val > 0.0 && val < 1e12)) {
+                /* 0 以下・NaN・無限大(と、1 TB/s 以上のありえない値)は、式の割り算や推定が壊れるので受け付けない */
+                source = "default (out of range)";
+            } else {
+                rs->mongo_restore_bps = val;
+            }
+        }
+        fclose(fp);
+    }
+    fprintf(stderr, "[MIG-INFO] restore_bps %.0f (%s)\n", rs->mongo_restore_bps, source);
+}
+
+/*
+ * /tmp/mongo_skip_fraction から割合 f(0〜1)か "auto"(量を式で決める)を読む。移送の開始時に 1 回だけ呼ぶ。
+ * ファイルが無い・数値として読めない・範囲外(NaN を含む)のときは 1.0(今と同じ動き)にする。
+ */
+static void mongo_load_skip_fraction(RAMState *rs)
+{
+    FILE *fp = fopen("/tmp/mongo_skip_fraction", "r");
+    const char *source = "file";
+    double val;
+    char word[32];     /* ファイルの最初の語("auto" か数値) */
+    char *end;         /* strtod が読み終えた位置(数値として読めたかの確かめ) */
+
+    rs->mongo_skip_fraction = 1.0;
+    rs->mongo_offload_auto = false;
+    mongo_load_restore_bps(rs);   /* Bs(下の offload_mode のログで値を出すので、先に決める) */
+    if (!fp) {
+        source = "default (no file)";
+    } else {
+        if (fscanf(fp, "%31s", word) != 1) {
+            source = "default (parse error)";
+        } else if (!strcmp(word, "auto")) {
+            /* f は 1.0 のまま(割合を指定するときの 1 回だけの肩代わりは動かない) */
+            rs->mongo_offload_auto = true;
+            source = "auto";
+        } else {
+            val = strtod(word, &end);
+            if (*end != '\0') {
+                source = "default (parse error)";
+            } else if (!(val >= 0.0 && val <= 1.0)) {
+                source = "default (out of range)";
+            } else {
+                rs->mongo_skip_fraction = val;
+            }
+        }
+        fclose(fp);
+    }
+    fprintf(stderr, "[MIG-INFO] skip_fraction %.3f (%s)\n", rs->mongo_skip_fraction, source);
+    if (rs->mongo_offload_auto) {
+        fprintf(stderr, "[MIG-INFO] offload_mode auto restore_bps=%.0f\n", rs->mongo_restore_bps);
+    }
+}
+
+/* 表の大きさを確かめ、上のメンバーを埋めてログを出す。ram_save_setup で表を受け取った後に呼ぶ */
+static void mongo_offload_init(RAMState *rs)
+{
+    uint32_t entry_num;   /* 表の先頭 4 バイトから読んだ行数 */
+    size_t expected;      /* 行数から計算した、表のあるべき大きさ(4 + 行数 × 20) */
+    uint32_t chunk;
+
+    /* 失敗したときはこのまま(肩代わりしない) */
+    rs->mongo_entry_num = 0;
+    rs->mongo_entries = NULL;
+    rs->mongo_offload_done = false;
+
+    if (rs->mongo_meta == NULL || rs->mongo_meta_size < sizeof(uint32_t)) {
+        fprintf(stderr, "[MIG-WARN] offload_init: no metadata (size %zu), offload disabled\n",
+                rs->mongo_meta_size);
+        return;
+    }
+
+    /* バイト列の先頭から行数を読み取り、表の大きさと合うか確かめる */
+    memcpy(&entry_num, rs->mongo_meta, sizeof(uint32_t));
+    expected = sizeof(uint32_t) + (size_t)entry_num * sizeof(LbaMapEntry);
+    if (rs->mongo_meta_size != expected) {
+        fprintf(stderr, "[MIG-WARN] offload_init: bad metadata size %zu "
+                "(entry_num=%u, expected %zu), offload disabled\n",
+                rs->mongo_meta_size, entry_num, expected);
+        return;
+    }
+
+    rs->mongo_entry_num = entry_num;
+    /* 行は表の中を指すだけ(コピーしない) */
+    rs->mongo_entries = (LbaMapEntry *)(rs->mongo_meta + sizeof(uint32_t));
+
+    /* 移送先(launch_mongo_prefetch_thread)と同じ規則で塊に分ける */
+    chunk = entry_num / PREFETCH_THREADS;
+    for (int i = 0; i < PREFETCH_THREADS; i++) {
+        rs->mongo_chunk_start[i] = i * chunk;
+        rs->mongo_chunk_end[i] = (i == PREFETCH_THREADS - 1) ? entry_num : (i + 1) * chunk;
+        rs->mongo_offload_start[i] = rs->mongo_chunk_end[i];
+    }
+
+    fprintf(stderr, "[MIG-INFO] offload_init entry_num=%u chunk=%u last_chunk=%u "
+            "skip_fraction=%.3f\n",
+            rs->mongo_entry_num,
+            rs->mongo_chunk_end[0] - rs->mongo_chunk_start[0],
+            rs->mongo_chunk_end[PREFETCH_THREADS - 1] -
+                rs->mongo_chunk_start[PREFETCH_THREADS - 1],
+            rs->mongo_skip_fraction);
+}
+
+/* GPFN のスキップ用ビットを消す。消す前に立っていたら true(計測と同じ範囲の確かめをする) */
+static bool mongo_clear_skip_bit(uint64_t gpfn)
+{
+    volatile uint8_t *bmp = (volatile uint8_t *)mongo_shared_bitmap;   /* ゲスト(mongod)も書き換えるので volatile で読む */
+    uint8_t mask;
+
+    /* consume_skipbitmap_token() と同じ範囲の確かめ(ビットマップが無い・範囲外なら何もしない) */
+    if (!bmp || gpfn >= mongo_bitmap_size * 8) {
+        return false;
+    }
+
+    /* 立っているときだけアトミックに消す(同じバイトの別のビットはゲストや取り消しの処理も書き換えるため。戻り値で消したかを判定) */
+    mask = 1 << (gpfn % 8);
+    if ((bmp[gpfn / 8] & mask) != 0) {
+        return (__sync_fetch_and_and(&mongo_shared_bitmap[gpfn / 8], (uint8_t)~mask) & mask) != 0;
+    } else {
+        return false;
+    }
+}
+
+/* 塊 i の後ろから count[i] 行を回し、ダーティビットマップに立てる。新しく立てたビットの数を返す */
+static uint64_t mongo_offload_tail(RAMState *rs, const uint32_t *count)
+{
+    RAMBlock *block;              /* pc.ram */
+    uint64_t npages;              /* pc.ram のページ数 */
+    uint64_t rows = 0;            /* 回した行数(弾いた行も含む) */
+    uint64_t new_bits = 0;        /* 0→1 になったビットの数(戻り値) */
+    uint64_t already_set = 0;     /* もう 1 だったビットの数 */
+    uint64_t rejected = 0;        /* PCI ホール・範囲外で弾いた行の数 */
+    uint64_t skip_cleared = 0;    /* スキップ用ビットを消した行の数(消さなければスキップされて送られなかった行) */
+    uint64_t dirty_after = 0;     /* 立て終えた後の migration_dirty_pages */
+
+    if (rs->mongo_entry_num == 0) {
+        return 0;
+    }
+
+    RCU_READ_LOCK_GUARD();
+    block = qemu_ram_block_by_name("pc.ram");
+    if (!block) {
+        fprintf(stderr, "[MIG-WARN] offload_tail: pc.ram not found\n");
+        return 0;
+    }
+    npages = block->used_length >> TARGET_PAGE_BITS;
+
+    WITH_QEMU_LOCK_GUARD(&rs->bitmap_mutex) {
+        for (int i = 0; i < PREFETCH_THREADS; i++) {
+            /* 塊 i でまだ移送先の担当として残っている行数を超えないよう切り詰める */
+            uint32_t remain = rs->mongo_offload_start[i] - rs->mongo_chunk_start[i];
+            uint32_t n = MIN(count[i], remain);
+            /* 回す範囲 [from, mongo_offload_start[i]) */
+            uint32_t from = rs->mongo_offload_start[i] - n;
+
+            for (uint32_t j = from; j < rs->mongo_offload_start[i]; j++) {
+                uint64_t gpfn = rs->mongo_entries[j].gpfn;
+                ram_addr_t ram_offset;
+
+                rows++;
+                if (mongo_gpfn_to_ram_offset(gpfn, npages, &ram_offset) != MONGO_GPFN_OK) {
+                    rejected++;
+                    continue;
+                }
+                /* スキップ用ビットを先に消す(ダーティビットを先に立てると、スキップとして送られうる) */
+                if (mongo_clear_skip_bit(gpfn)) {
+                    skip_cleared++;
+                }
+                /* colo_record_bitmap() と同じ立て方(戻り値は立てる前の値) */
+                if (!test_and_set_bit(ram_offset >> TARGET_PAGE_BITS, block->bmap)) {
+                    new_bits++;
+                    rs->migration_dirty_pages++;
+                } else {
+                    already_set++;
+                }
+            }
+            /* 次に呼ばれたときは、この位置より前から選ぶ */
+            rs->mongo_offload_start[i] = from;
+        }
+        /* migration_dirty_pages は bitmap_mutex で守られているので、ロックの中で写す */
+        dirty_after = rs->migration_dirty_pages;
+    }
+
+    /* 表示はロックを離してから */
+    fprintf(stderr, "[MIG-INFO] offload_tail rows=%" PRIu64 " new_bits=%" PRIu64
+            " already_set=%" PRIu64 " rejected=%" PRIu64 " skip_cleared=%" PRIu64
+            " dirty_pages=%" PRIu64 "\n",
+            rows, new_bits, already_set, rejected, skip_cleared, dirty_after);
+    return new_bits;
+}
+
+/* Bm(バイト/秒)。移送スレッドが測った帯域の最大値を、移送の帯域の上限の設定で抑えたもの。まだ測れていなければ 0 */
+static double mongo_mig_bps(void)
+{
+    double bm = migrate_get_current()->mongo_bw_max_bps;
+    double max_bps = migrate_max_bandwidth();
+
+    return bm > max_bps ? max_bps : bm;
+}
+
+/*
+ * 移送先の担当のうち、まだ復元していない行数の推定(R)。
+ * 表を送ってからの経過時間 × Bs だけ、各塊が前から等しく進んだとみなす(ただし移送元の担当の始まりで止まる)。
+ * pos が NULL でなければ、各塊の推定の位置を入れて返す(mongo_offload_round で塊ごとに分けるときに使う)。
+ */
+static uint32_t mongo_dst_remaining_rows(RAMState *rs, int64_t now_mono_ms, uint32_t *pos)
+{
+    double done_rows;       /* 移送先が復元し終えたとみなす行数(全部の塊の合計) */
+    uint32_t per_chunk;     /* 1 つの塊あたりの進んだ行数 */
+    uint32_t remain = 0;    /* 戻り値: 残りの行数の合計 */
+    uint32_t dst_pos;       /* 塊 i の中で、移送先が次に復元する行の推定の位置 */
+
+    if (rs->mongo_entry_num == 0 || rs->mongo_table_sent_mono_ms == 0) {
+        return 0;
+    }
+
+    done_rows = (now_mono_ms - rs->mongo_table_sent_mono_ms) / 1000.0 *
+                rs->mongo_restore_bps / TARGET_PAGE_SIZE;
+    per_chunk = done_rows / PREFETCH_THREADS;
+
+    for (int i = 0; i < PREFETCH_THREADS; i++) {
+        dst_pos = rs->mongo_chunk_start[i] + per_chunk;
+        if (dst_pos > rs->mongo_offload_start[i]) {
+            dst_pos = rs->mongo_offload_start[i];
+        }
+        remain += rs->mongo_offload_start[i] - dst_pos;
+        if (pos) {
+            pos[i] = dst_pos;
+        }
+    }
+    return remain;
+}
+
+/* 移送先の最後の報告から R(移送先の残りの行数)を求める。pos には報告の位置を、移送元の担当の始まりで頭打ちにして入れる */
+static uint32_t mongo_dst_remaining_rows_reported(RAMState *rs, MigrationState *s, uint32_t *pos)
+{
+    uint32_t remain = 0;    /* 戻り値: 残りの行数の合計 */
+    for (int i = 0; i < PREFETCH_THREADS; i++) {
+        pos[i] = qatomic_read(&s->mongo_dst_pos[i]);   /* 受け取るスレッドが書いている途中でもよい(誤差は報告 1 回分まで) */
+
+        if(pos[i] > rs->mongo_offload_start[i]) {   /* 追いついた塊は残り 0(引き算が回り込まないよう、先に比べる) */
+            pos[i] = rs->mongo_offload_start[i];
+        } else {
+            remain += rs->mongo_offload_start[i] - pos[i];
+        }
+    }
+    return remain;
+}
+
+/* 報告の位置の合計の差 ÷ 移送先の時刻の差で Bs(バイト/秒)を求め、今使う Bs を返す。
+ * MONGO_BS_WINDOW_MS ごとに求め直し、増えていなければ前の値のまま(まだ求めていなければ mongo_restore_bps) */
+static double mongo_update_restore_bps(RAMState *rs, MigrationState *s, const uint32_t *pos)
+{
+    uint64_t cur_rows = 0;   /* 今の報告の、各塊の位置(頭打ちにしたもの)の合計 */
+    int64_t dst_ms;          /* 今の報告を送った時の移送先の時刻 */
+
+    dst_ms = qatomic_read(&s->mongo_dst_mono_ms);   /* 1 回だけ読む(比べる時刻と割る時刻を同じ報告のものにする) */
+
+    /* 位置(行の番号)の合計。各塊の始まりは変わらないので、2 つの報告の合計の差 = その間に進んだ行数 */
+    for(int i = 0; i < PREFETCH_THREADS; i++) {
+        cur_rows += pos[i];
+    }
+    
+    /* 起点が無い時は起点にするだけ。起点から MONGO_BS_WINDOW_MS たったら求め直して、起点を今の報告にする */
+    if (rs->mongo_bs_base_dst_mono_ms == 0 || dst_ms - rs->mongo_bs_base_dst_mono_ms >= MONGO_BS_WINDOW_MS) {
+        if (rs->mongo_bs_base_dst_mono_ms != 0 && cur_rows > rs->mongo_bs_base_rows) {
+                rs->mongo_bs_measured_bps = (double)((cur_rows - rs->mongo_bs_base_rows) * TARGET_PAGE_SIZE * 1000) / (double)(dst_ms- rs->mongo_bs_base_dst_mono_ms);
+        }
+        rs->mongo_bs_base_dst_mono_ms = dst_ms;
+        rs->mongo_bs_base_rows = cur_rows;
+    }
+    
+    /* まだ 1 回も求めていなければ、ファイルの値(mongo_load_restore_bps) */
+    return rs->mongo_bs_measured_bps > 0 ? rs->mongo_bs_measured_bps : rs->mongo_restore_bps;
+}
+
+/*
+ * 復元の肩代わりの入口。ram_state_pending_estimate / _exact の両方から呼ぶ。
+ * auto(mongo_offload_auto): 移送元と移送先が同時に終わる量 x = (Bm×R − Bs×D) ÷ (Bm+Bs) を求め、正なら回す。
+ *   R・Bs は移送先からの進み具合の報告から求め、報告が届くまでは表を送ってからの時間とファイルの Bs で推定する。
+ * 割合を指定するとき: f から各塊の行数を決め、最初の 1 回だけ回す。
+ */
+static void mongo_offload_round(RAMState *rs)
+{
+    int64_t now_mono_ms;                  /* 今の時刻(mongo_mono_ms()) */
+    uint32_t pos[PREFETCH_THREADS];       /* 各塊の、移送先の位置(報告の値か推定) */
+    uint32_t r_rows = 0;                  /* R: 移送先の残りの行数 */
+    double bm, bs;                        /* Bm, Bs(バイト/秒) */
+    double d_bytes;                       /* D: 移送元の送り残り(バイト) */
+    double x_bytes;                       /* 回す量(バイト) */
+    uint32_t x_rows;                      /* 回す量(行) */
+    uint32_t count[PREFETCH_THREADS];     /* 塊ごとに回す行数(割合を指定するときと共用) */
+    uint64_t requested = 0;               /* 割合を指定するとき: count の合計(ログ用) */
+    uint64_t new_bits;                    /* 割合を指定するとき: 新しく立てたビットの数(ログ用) */
+    MigrationState *s = migrate_get_current();   /* 移送先からの進み具合の報告(mongo_dst_pos など)の入れ物 */
+
+    if (rs->mongo_offload_auto == true) {
+        /* 表が無い・まだ送っていないときは何もしない(毎回呼ばれるのでログも出さない) */
+        if (rs->mongo_entry_num == 0 || rs->mongo_table_sent_mono_ms == 0) {
+            return;
+        }
+
+        /* 推定の材料: R と各塊の推定の位置、Bm(まだ測れていなければ戻る)、Bs、D(スキップ分も含むので多め) */
+        now_mono_ms = mongo_mono_ms();
+        bm = mongo_mig_bps();
+
+        /* 移送先からの報告が来ていれば、R と Bs をそこから求める。来ていなければ(return-path が無効など)、表を送ってからの時間とファイルの Bs で推定する */
+        if(qatomic_read(&s->mongo_progress_count) > 0) {
+            r_rows = mongo_dst_remaining_rows_reported(rs, s, pos);
+            bs = mongo_update_restore_bps(rs, s, pos);
+        } else {
+            r_rows = mongo_dst_remaining_rows(rs, now_mono_ms, pos);
+            bs = rs->mongo_restore_bps;
+        }
+        if (bm == 0) {
+            return;
+        }
+        
+        d_bytes = rs->migration_dirty_pages * TARGET_PAGE_SIZE;
+
+        /* (D + x) ÷ Bm = (R − x) ÷ Bs を x について解く。負・少量なら回さない(取り消せないので double のうちに比べる) */
+        x_bytes = (bm * r_rows * TARGET_PAGE_SIZE - bs * d_bytes) / (bm + bs);
+        if (x_bytes < MONGO_OFFLOAD_MIN_ROWS * TARGET_PAGE_SIZE) {
+            return;
+        }
+        x_rows = x_bytes / TARGET_PAGE_SIZE;
+
+        /* x 行を塊ごとの残りに比例して分ける(遅れている塊から多く回す。x ≤ R なので残りは超えない) */
+        for (int i = 0; i < PREFETCH_THREADS; i++) {
+            double size = rs->mongo_offload_start[i] - pos[i];
+            if (size <= 0) {
+                count[i] = 0;
+            } else {
+                count[i] = (uint32_t)(x_rows * (size / r_rows));
+            }
+        }
+        /* 回すときだけ出す(elapsed_ms は表を送ってから、R・x は行、D は MiB、bm・bs はバイト/秒) */
+        fprintf(stderr, "[MIG-INFO] offload_auto elapsed_ms=%" PRId64 " R=%u D_mib=%.1f bm=%.0f bs=%.0f x=%u\n",
+                now_mono_ms - rs->mongo_table_sent_mono_ms, r_rows, d_bytes / (1024 * 1024), bm, bs, x_rows);
+        fprintf(stderr, "[MIG-TIME] offload_auto %.3f\n", g_get_real_time() / 1e6);
+        mongo_offload_tail(rs, count);
+    } else {
+        /* 割合を指定するとき: もう回した・表が無い・f = 1.0 のときは何もしない(1 回目の取り直しの直後に 1 回だけ回す) */
+        if (rs->mongo_offload_done || rs->mongo_entry_num == 0 ||
+            rs->mongo_skip_fraction >= 1.0) {
+            return;
+        }
+
+        /* 塊 i の大きさ × (1 − f) を後ろから回す(端数は切り捨て) */
+        for (int i = 0; i < PREFETCH_THREADS; i++) {
+            uint32_t size = rs->mongo_chunk_end[i] - rs->mongo_chunk_start[i];
+
+            count[i] = (uint32_t)(size * (1.0 - rs->mongo_skip_fraction));
+            requested += count[i];
+        }
+        new_bits = mongo_offload_tail(rs, count);
+        rs->mongo_offload_done = true;
+
+        /* 集計(bench_analyze.py・offload_stage1_summary.py)が拾う行 */
+        fprintf(stderr, "[MIG-INFO] offload_round sync=%" PRIu64 " skip_fraction=%.3f"
+                " requested=%" PRIu64 " new_bits=%" PRIu64 "\n",
+                stat64_get(&mig_stats.dirty_sync_count), rs->mongo_skip_fraction,
+                requested, new_bits);
+        fprintf(stderr, "[MIG-TIME] offload_round %.3f\n", g_get_real_time() / 1e6);
+    }
+}
+#endif
+
 /*
  * Each of ram_save_setup, ram_save_iterate and ram_save_complete has
  * long-running RCU critical section.  When rcu-reclaims in the code
@@ -3785,9 +4303,11 @@ static int ram_save_setup(QEMUFile *f, void *opaque, Error **errp)
     RAMState *rs = *rsp; // QEMU標準の移送状態構造体
     rs->mongo_meta = NULL;
     rs->mongo_meta_size = 0;
+    mongo_load_skip_fraction(rs);
     mmap_shared_bitmap(); // スキップ判定用の共有メモリをマップ
     ram_mongo_migration_init(); // QEMU側のビットマップ管理用データ構造を初期化
     wait_for_mongo_migration_action(1); // ゲストDBへPhase 1(クリーンページ収集)を要求し完了を待機
+    mongo_offload_init(rs);
 
     // 構造体にデータが入っていれば送信
     if (rs->mongo_meta != NULL && rs->mongo_meta_size > 0) {
@@ -3798,15 +4318,12 @@ static int ram_save_setup(QEMUFile *f, void *opaque, Error **errp)
         // 3. メタデータ本体（バイト列）をストリームに流し込む
         qemu_put_buffer(f, rs->mongo_meta, rs->mongo_meta_size);
         // 4. 転送量を統計情報に追加する処理（8 + 8 + データサイズ）
+        rs->mongo_table_sent_mono_ms = mongo_mono_ms();   /* 報告が届く前の、移送先の進み具合の推定の起点 */
         ram_transferred_add(16 + rs->mongo_meta_size);
-        // 5. 送信が終わったら安全に解放し，ポインタをリセット（リーク防止）
         fprintf(stderr, "[MIG-INFO] Sent MongoDB Metadata (%lu bytes).\n", rs->mongo_meta_size);
         fprintf(stderr, "[MIG-TIME] metadata_sent %.3f\n", g_get_real_time() / 1e6); /* 診断用: 時系列の突き合わせ */
-        free(rs->mongo_meta);
-        rs->mongo_meta = NULL;
-        rs->mongo_meta_size = 0;
-
-        // sleep(10);
+    } else {
+        rs->mongo_table_sent_mono_ms = 0;
     }
 #else
     printf("[MIG-INFO] Running normal precopy.\n");
@@ -4127,7 +4644,7 @@ void output_migration_experiment_results(void)
                 continue;   /* スキップしていないページは出さない */
             }
             uint64_t off  = p << TARGET_PAGE_BITS;
-            uint64_t gpfn = (off + (off >= 0xC0000000ULL ? 0x40000000ULL : 0)) >> TARGET_PAGE_BITS;
+            uint64_t gpfn = mongo_ram_offset_to_gpfn(off);
             fprintf(dump, "%" PRIu64 ",%u,%08x,%s\n", gpfn, mongo_skip_state[p],
                     mongo_sig1_hash[p], mongo_crc_hw ? "hw" : "sw");
         }
@@ -4146,7 +4663,7 @@ void output_migration_experiment_results(void)
         for (uint64_t p = 0; p < mongo_track_npages && shown < 10; p++) {
             if (mongo_skip_state[p] == MONGO_SKIP_UNSAFE) {
                 uint64_t off = p << TARGET_PAGE_BITS;
-                uint64_t gpa = off + (off >= 0xC0000000ULL ? 0x40000000ULL : 0);
+                uint64_t gpa = mongo_ram_offset_to_gpfn(off) << TARGET_PAGE_BITS;
                 printf(" page=0x%" PRIx64 "(gpa=0x%" PRIx64 ")", p, gpa);
                 shown++;
             }
@@ -4249,8 +4766,20 @@ static void ram_state_pending_estimate(void *opaque, uint64_t *must_precopy,
 {
     RAMState **temp = opaque;
     RAMState *rs = *temp;
+    uint64_t remaining_size;
 
-    uint64_t remaining_size = rs->migration_dirty_pages * TARGET_PAGE_SIZE;
+#if ENABLE_MONGO_SYNC_EXPERIMENT
+    /*
+     * 残量を計算する前に回す(回した分が今回の切り替えの判断に入る)。
+     * 毎回呼ばれるので、_exact が呼ばれない間も追加で回せる。
+     * 使うのは RCU と bitmap_mutex だけで、ここは BQL を持たずに呼ばれる。
+     */
+    if (rs->mongo_offload_auto == true) {
+        mongo_offload_round(rs);
+    }
+#endif
+
+    remaining_size = rs->migration_dirty_pages * TARGET_PAGE_SIZE;
 
     if (migrate_postcopy_ram()) {
         /* We can do postcopy, and all the data is postcopiable */
@@ -4273,6 +4802,13 @@ static void ram_state_pending_exact(void *opaque, uint64_t *must_precopy,
             migration_bitmap_sync_precopy(false);
         }
         bql_unlock();
+#if ENABLE_MONGO_SYNC_EXPERIMENT
+        /*
+         * 取り直しの直後、残量を計算する前に回す(回した分が今回の切り替えの判断に入る)。
+         * 使うのは RCU と bitmap_mutex だけなので BQL の外で呼ぶ。
+         */
+        mongo_offload_round(rs);
+#endif
     }
 
     remaining_size = rs->migration_dirty_pages * TARGET_PAGE_SIZE;
@@ -5141,85 +5677,169 @@ static GlobalRestoreMeta * deserialize_metadata(MongoPrefetchArgs *args)
 */
 
 // 🌟 1. バックグラウンドで動く「コルーチン」のワーカー関数
+/* 1回の読み出しでまとめる最大のページ数(128KB)。ディスク上で連続する行(同じブロックのページ)をまとめて読み、
+ * 共有ストレージへの問い合わせの回数を減らす(4KB ずつ読むと、1回ごとの往復の遅さで復元が移送に間に合わなかった) */
+#define RESTORE_MAX_BATCH 32
+
+/*
+ * 1ページ分の書き込み: 読み出したページ buf を、表の行 i のページとしてゲストのメモリへ書き込む。
+ * ネットワークで届いたページは上書きしない(状態 0 のときだけ 2(コピー中)にしてコピーし、終わったら 3(ディスク完了)にする)。
+ */
+static void mongo_restore_one_page(RAMBlock *block, uint32_t i, uint64_t page_idx,
+                                   uint64_t ram_offset, const void *buf, int ret)
+{
+    // 計測: ディスクから読んだ内容の CRC を記録する(書き込めたら下で結果を上書き)
+    if (g_restore_outcome) {
+        if (ret == 0) {
+            g_restore_crc[i] = mongo_page_crc(buf);
+            g_restore_outcome[i] = RESTORE_NET_DURING;
+        } else {
+            g_restore_outcome[i] = RESTORE_READ_ERR;
+        }
+    }
+
+    // 2回目のチェック：ディスクから読み込んでいる間に、ネットワークから最新データが届かなかったか再確認する
+    if (ret == 0 && g_mongo_page_received && !g_mongo_page_received[page_idx]) {
+        // 🌟 状態 0 (初期) の場合のみ、状態 2 (memcpy中) へ遷移させる
+        if (__sync_bool_compare_and_swap(&g_mongo_page_received[page_idx], 0, 2)) {
+
+            // 状態 2 を確保したので、ネットワーク受信と絶対に衝突しない！安全にコピー
+            void *host_addr = block->host + ram_offset;
+            memcpy(host_addr, buf, TARGET_PAGE_SIZE);
+
+            // 🌟 コピーが終わったら状態 3 (ディスク完了) に変更し、ロックを解放する
+            __sync_lock_test_and_set(&g_mongo_page_received[page_idx], 3);
+            if (g_restore_outcome) {
+                g_restore_outcome[i] = RESTORE_WRITTEN;
+            }
+        }
+    }
+}
+
 static void mongo_prefetch_co_entry(void *opaque)
 {
     PrefetchCoArgs *args = (PrefetchCoArgs *)opaque;
     RAMBlock *block = qemu_ram_block_by_name("pc.ram");
+    LbaMapEntry *entries = g_lba_map_table.entries;
 
-    // 直接ホストメモリを触らず、一時的な「バウンスバッファ」を確保する
-    void *bounce_buf = g_malloc(TARGET_PAGE_SIZE);
+    // 直接ホストメモリを触らず、一時的な「バウンスバッファ」を確保する(まとめて読む最大の大きさ)
+    void *bounce_buf = g_malloc(TARGET_PAGE_SIZE * RESTORE_MAX_BATCH);
+    uint64_t page_idx[RESTORE_MAX_BATCH], ram_offset[RESTORE_MAX_BATCH];
+    bool already[RESTORE_MAX_BATCH];
 
-    for (uint32_t i = args->start_idx; i < args->end_idx; i++) {
-        uint64_t gpfn = g_lba_map_table.entries[i].gpfn;
-        uint64_t lba  = g_lba_map_table.entries[i].lba;
+    uint32_t i = args->start_idx;
+    while (i < args->end_idx) {
+        uint64_t lba = entries[i].lba;
+        if (lba == 0) {
+            i++;
+            /* 進み具合の報告用に、次に復元する行を残す(i を進めた所すべてで書く。読まずに飛ばした行も進んだとみなす) */
+            g_mongo_restore_pos[args->chunk_num] = i;
+            continue;
+        }
 
-        if (lba > 0) {
-            uint64_t gpa = gpfn << TARGET_PAGE_BITS;
-            uint64_t ram_offset = (gpa >= 0x100000000ULL) ? (gpa - 0x40000000ULL) : gpa;
-            uint64_t page_idx = ram_offset >> TARGET_PAGE_BITS;
-            
-            // 1回目のチェック：既にネットワークから届いていればスキップ
-            if (g_mongo_page_received && g_mongo_page_received[page_idx]) {
-                if (g_restore_outcome) {
-                    g_restore_outcome[i] = RESTORE_NET_BEFORE;
-                }
+        // ディスク上で連続する行(LBA が 8 セクタ = 4KB ずつ続く行)を、最大 RESTORE_MAX_BATCH 行まとめる。
+        // メモリ側(GPFN)は連続していなくてよい(ページごとにコピー先を求める)
+        uint32_t n = 1;
+        while (i + n < args->end_idx && n < RESTORE_MAX_BATCH &&
+               entries[i + n].lba == lba + 8ULL * n) {
+            n++;
+        }
+
+        // 1回目のチェック：既にネットワークから届いているページを調べる。全部届いていれば読まない
+        uint32_t pending = 0;
+        for (uint32_t k = 0; k < n; k++) {
+            ram_addr_t off;
+            if (mongo_gpfn_to_ram_offset(entries[i + k].gpfn, g_mongo_page_count, &off) != MONGO_GPFN_OK) {
+                // pc.ram の外や RAM の無い範囲を指す行(本来ありえない)は書き込まない
+                fprintf(stderr, "[PREFETCH-WARN] gpfn out of pc.ram: %" PRIu64 "\n",
+                        (uint64_t)entries[i + k].gpfn);
+                ram_offset[k] = 0;
+                page_idx[k] = 0;
+                already[k] = true;
                 continue;
             }
-
-            // ホストメモリ(host_addr)ではなく、一時バッファ(bounce_buf)へ読み込む！
-            // 読み込んでいる最中は Yield され、ネットワーク受信処理が進む
-            int ret = blk_co_pread(args->blk, lba * 512, TARGET_PAGE_SIZE, bounce_buf, 0);
-
-            // 計測: ディスクから読んだ内容の CRC を記録する(書き込めたら下で結果を上書き)
-            if (g_restore_outcome) {
-                if (ret == 0) {
-                    g_restore_crc[i] = mongo_page_crc(bounce_buf);
-                    g_restore_outcome[i] = RESTORE_NET_DURING;
-                } else {
-                    g_restore_outcome[i] = RESTORE_READ_ERR;
+            ram_offset[k] = off;
+            page_idx[k] = off >> TARGET_PAGE_BITS;
+            already[k] = g_mongo_page_received[page_idx[k]];
+            if (already[k]) {
+                if (g_restore_outcome) {
+                    g_restore_outcome[i + k] = RESTORE_NET_BEFORE;
                 }
-            }
-
-            // 2回目のチェック：ディスクから読み込んでいる間に、ネットワークから最新データが届かなかったか再確認する
-            if (ret == 0 && g_mongo_page_received && !g_mongo_page_received[page_idx]) {
-                // 🌟 状態 0 (初期) の場合のみ、状態 2 (memcpy中) へ遷移させる
-                if (__sync_bool_compare_and_swap(&g_mongo_page_received[page_idx], 0, 2)) {
-                    
-                    // 状態 2 を確保したので、ネットワーク受信と絶対に衝突しない！安全にコピー
-                    void *host_addr = block->host + ram_offset;
-                    memcpy(host_addr, bounce_buf, TARGET_PAGE_SIZE);
-                    
-                    // 🌟 コピーが終わったら状態 3 (ディスク完了) に変更し、ロックを解放する
-                    __sync_lock_test_and_set(&g_mongo_page_received[page_idx], 3);
-                    if (g_restore_outcome) {
-                        g_restore_outcome[i] = RESTORE_WRITTEN;
-                    }
-                }
-            }
-
-            if (ret < 0) {
-                fprintf(stderr, "[PREFETCH-WARN] blk_co_pread failed at LBA: %lu\n", (unsigned long)lba);
+            } else {
+                pending++;
             }
         }
+        if (pending == 0) {
+            i += n;
+            g_mongo_restore_pos[args->chunk_num] = i;
+            continue;
+        }
+
+        // まとめて1回で読む(読み込んでいる最中は Yield され、ネットワーク受信処理が進む)
+        int ret = blk_co_pread(args->blk, lba * 512, (int64_t)n * TARGET_PAGE_SIZE, bounce_buf, 0);
+        if (ret < 0) {
+            fprintf(stderr, "[PREFETCH-WARN] blk_co_pread failed at LBA: %lu (%u pages)\n",
+                    (unsigned long)lba, n);
+        }
+
+        // 読み込んだ n ページを、それぞれのメモリの位置へ書き込む(ディスクからは読み直さない)
+        for (uint32_t k = 0; k < n; k++) {
+            if (!already[k]) {
+                mongo_restore_one_page(block, i + k, page_idx[k], ram_offset[k],
+                                       (uint8_t *)bounce_buf + (size_t)k * TARGET_PAGE_SIZE, ret);
+            }
+        }
+        i += n;
+        g_mongo_restore_pos[args->chunk_num] = i;
     }
 
     // 一時バッファを解放
     g_free(bounce_buf);
 
     // コルーチン完了をカウントアップ (アトミック操作)
-    __sync_fetch_and_add(&g_prefetch_completed_count, 1);
+    /* 計測: 最後のコルーチンが終わった時刻(restores_completed は移送の完了後に確かめた時刻なので、それより早く終わっても分からない) */
+    if (__sync_fetch_and_add(&g_prefetch_completed_count, 1) == PREFETCH_THREADS - 1) {
+        mongo_progress_timer_stop(true);   /* 全部の塊が終わったので、進み具合の報告を止める */
+        fprintf(stderr, "[MIG-TIME] restores_finished %.3f\n", g_get_real_time() / 1e6);
+    }
     g_free(args);
+}
+
+/* 各塊の位置と移送先の時刻を移送元へ送り、MONGO_PROGRESS_INTERVAL_MS 後の次の回を予約する(メインループのスレッドで動く) */
+static void mongo_progress_timer_cb(void *opaque)
+{
+    /* 送れなくても(return path が無い: -EIO)次を予約する。止めるのは mongo_progress_timer_stop だけ */
+    migrate_send_rp_mongo_progress(migration_incoming_get_current(), g_mongo_restore_pos, mongo_mono_ms());
+    timer_mod(g_mongo_progress_timer, mongo_mono_ms() + MONGO_PROGRESS_INTERVAL_MS);
+}
+
+/* 報告のタイマーを止めて消す(send_last なら最後に 1 回送る)。もう消えていれば何もしない(呼ぶ所が 2 つあるため) */
+static void mongo_progress_timer_stop(bool send_last)
+{
+    if (g_mongo_progress_timer == NULL) {
+        return;
+    } else {
+        if(send_last) {   /* 全部の塊が終わった時: 終わりの位置を移送元へ知らせる(タイマーの次の回を待たない) */
+            migrate_send_rp_mongo_progress(migration_incoming_get_current(), g_mongo_restore_pos, mongo_mono_ms());
+        }
+        /* 予約を取り消してから消す */
+        timer_del(g_mongo_progress_timer);
+        timer_free(g_mongo_progress_timer);
+        g_mongo_progress_timer = NULL;
+    }
 }
 
 // 🌟 2. メタデータ受信時 (Signal 1) に呼ばれる起動関数
 static void launch_mongo_prefetch_thread(void)
 {
-    // 保護マップの初期化 (4GBメモリなら1MBの配列で十分)
-    if(!g_mongo_page_received) {
-        g_mongo_page_received = g_malloc0(1048576);
-    } else {
-        memset((void*)g_mongo_page_received, 0, 1048576);
-    }
+    // 保護マップの初期化: pc.ram のページ数だけ確保する(4GiB なら 1MB、8GiB なら 2MB)
+    RAMBlock *ram = qemu_ram_block_by_name("pc.ram");
+    uint64_t pages = ram ? qemu_ram_get_used_length(ram) >> TARGET_PAGE_BITS : 0;
+    g_free((void *)g_mongo_page_received);
+    g_mongo_page_received = pages ? g_malloc0(pages) : NULL;
+    g_mongo_ram_block = ram;
+    g_mongo_page_count = pages;
+    fprintf(stderr, "[MIG-INFO] page state map: %" PRIu64 " pages\n", pages);
 
     // 計測: エントリごとの復元結果と CRC の記録場所(全て RESTORE_NOLBA / 0 で始まる)
     // 計測しないとき(既定)は記録場所を用意せず、復元のたびの CRC の計算もしない
@@ -5249,10 +5869,15 @@ static void launch_mongo_prefetch_thread(void)
             args->blk = blk;
             args->start_idx = i * chunk;
             args->end_idx = (i == PREFETCH_THREADS - 1) ? total : (i + 1) * chunk;
+            args->chunk_num = i;
+            g_mongo_restore_pos[i] = args->start_idx;   /* 最初の報告までに、まだ 1 行も復元していない位置を入れておく */
 
             Coroutine *co = qemu_coroutine_create(mongo_prefetch_co_entry, args);
             qemu_coroutine_enter(co);
         }
+        /* 進み具合の報告を始める(コルーチンと同じく、復元するディスクが見つかったときだけ) */
+        g_mongo_progress_timer = timer_new_ms(QEMU_CLOCK_REALTIME, mongo_progress_timer_cb, NULL);
+        timer_mod(g_mongo_progress_timer, mongo_mono_ms() + MONGO_PROGRESS_INTERVAL_MS);
     }
 }
 
@@ -5308,6 +5933,7 @@ static int ram_load_precopy(QEMUFile *f)
         ram_addr_t addr;
         void *host = NULL, *host_bak = NULL;
         uint8_t ch;
+        RAMBlock *mongo_block = NULL;   // 状態の配列の対象(pc.ram)かどうかの判定用
 
         /*
          * Yield periodically to let main loop run, but an iteration of
@@ -5341,6 +5967,7 @@ static int ram_load_precopy(QEMUFile *f)
                      RAM_SAVE_FLAG_XBZRLE | RAM_SAVE_FLAG_SKIPPED)) {
             RAMBlock *block = ram_block_from_stream(mis, f, flags,
                                                     RAM_CHANNEL_PRECOPY);
+            mongo_block = block;
 
             host = host_from_ram_block_offset(block, addr);
             /*
@@ -5401,18 +6028,14 @@ static int ram_load_precopy(QEMUFile *f)
                 break;
             }
             // 🌟 ゼロページ書き込み前にもロックを取得
-            acquire_network_page_lock(addr);
+            acquire_network_page_lock(mongo_block, addr);
             ram_handle_zero(host, TARGET_PAGE_SIZE);
             break;
 
         case RAM_SAVE_FLAG_PAGE:
             // 🌟 実データ書き込み前にロックを取得（これで memcpy との衝突が物理的に不可能になる）
-            acquire_network_page_lock(addr);
+            acquire_network_page_lock(mongo_block, addr);
             qemu_get_buffer(f, host, TARGET_PAGE_SIZE);
-            // 最新データをネットワークから受け取ったらフラグを立てる（上書き防止）
-            if (g_mongo_page_received) {
-                g_mongo_page_received[addr >> TARGET_PAGE_BITS] = 1;
-            }
             break;
 
         case RAM_SAVE_FLAG_XBZRLE:
