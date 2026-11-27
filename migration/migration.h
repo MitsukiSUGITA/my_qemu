@@ -48,7 +48,7 @@ typedef struct ThreadPool ThreadPool;
 #define  MIGRATION_RESUME_ACK_VALUE  (1)
 
 /*
- * 復元の肩代わり 段階 3: 移送先 → 移送元の進み具合の報告(MIG_RP_MSG_MONGO_PROGRESS)の中身の大きさ。
+ * 復元の肩代わり: 移送先 → 移送元の進み具合の報告(MIG_RP_MSG_MONGO_PROGRESS)の中身の大きさ。
  * 並びは 各塊の位置(be32 × MONGO_PROGRESS_POS_NUM)→ 送った時の移送先の時刻(be64、移送先の mongo_mono_ms())。
  * MONGO_PROGRESS_POS_NUM は ram.c の PREFETCH_THREADS(移送先の復元の塊の数)と同じ値にする(ram.c で確かめる)
  */
@@ -327,19 +327,18 @@ struct MigrationState {
     uint64_t threshold_size;
 
     /*
-     * 復元の肩代わり 段階 2 で使う Bm(バイト/秒)。migration_update_counters() が 100 ms ごとに測る帯域の最大値。
-     * 切り替えを待たせている間は送る量が減って帯域が小さく出るため、最大値を使う。
+     * 復元の肩代わりで使う Bm(バイト/秒)。migration_update_counters() が 100 ms ごとに測る帯域の最大値。
+     * 送る量が少ない区切り(移送の終わり近くなど)では帯域が小さく出るため、最大値を使う。
      */
     double mongo_bw_max_bps;
 
     /*
-     * 復元の肩代わり 段階 3: 移送先からの最後の進み具合の報告(MIG_RP_MSG_MONGO_PROGRESS)。
+     * 復元の肩代わり: 移送先からの最後の進み具合の報告(MIG_RP_MSG_MONGO_PROGRESS)。
      * source_return_path_thread が書き、移送スレッドが読む(qatomic_set / qatomic_read)。
      * 16 個がまとめて変わる保証はない(書いている途中に読むと前後の報告が混ざる。位置は増える一方なので、誤差は報告 1 回分まで)
      */
     uint32_t mongo_dst_pos[MONGO_PROGRESS_POS_NUM]; /* 各塊の、移送先が次に復元する行(表の行番号) */
     int64_t mongo_dst_mono_ms;           /* その報告を送った時の移送先の時刻(移送先の時計。差だけを使う: Bs の計算) */
-    int64_t mongo_progress_recv_mono_ms; /* その報告を受け取った時の移送元の時刻(移送元の時計: 報告の古さの計算) */
     uint64_t mongo_progress_count;       /* 受け取った報告の数(0 = まだ来ていない。return-path が無効など) */
 
     /* params from 'migrate-set-parameters' */
