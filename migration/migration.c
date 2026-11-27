@@ -88,6 +88,8 @@ enum mig_rp_message_type {
     MIG_RP_MSG_RESUME_ACK,   /* tell source that we are ready to resume */
     MIG_RP_MSG_SWITCHOVER_ACK, /* Tell source it's OK to do switchover */
 
+    MIG_RP_MSG_MONGO_PROGRESS, /* 復元の肩代わり 段階 3 の進み具合。data (pos: be32 × MONGO_PROGRESS_POS_NUM, dst_mono_ms: be64) */
+
     MIG_RP_MSG_MAX
 };
 
@@ -1207,6 +1209,20 @@ void migrate_send_rp_resume_ack(MigrationIncomingState *mis, uint32_t value)
     migrate_send_rp_message(mis, MIG_RP_MSG_RESUME_ACK, sizeof(buf), &buf);
 }
 
+/* 復元の肩代わり 段階 3: 各塊の位置と移送先の時刻を return path で移送元へ送る(並びは migration.h の MONGO_PROGRESS_MSG_LEN) */
+int migrate_send_rp_mongo_progress(MigrationIncomingState *mis,
+                                   const uint32_t *pos, int64_t dst_mono_ms)
+{
+    uint8_t buf[MONGO_PROGRESS_MSG_LEN];
+
+    for (int i = 0; i < MONGO_PROGRESS_POS_NUM; i++) {
+        stl_be_p(buf + i * 4, pos[i]);
+    }
+    stq_be_p(buf + MONGO_PROGRESS_POS_NUM * 4, dst_mono_ms);
+
+    return migrate_send_rp_message(mis, MIG_RP_MSG_MONGO_PROGRESS, MONGO_PROGRESS_MSG_LEN, buf);
+}
+
 bool migration_is_running(void)
 {
     MigrationState *s = current_migration;
@@ -1842,6 +1858,11 @@ int migrate_init(MigrationState *s, Error **errp)
     s->vm_old_state = -1;
     s->iteration_initial_bytes = 0;
     s->threshold_size = 0;
+    s->mongo_bw_max_bps = 0;
+    memset(s->mongo_dst_pos, 0, sizeof(s->mongo_dst_pos));
+    s->mongo_dst_mono_ms = 0;
+    s->mongo_progress_recv_mono_ms = 0;
+    s->mongo_progress_count = 0;
     s->switchover_acked = false;
     s->rdma_migration = false;
     /*
@@ -2414,6 +2435,7 @@ static struct rp_cmd_args {
     [MIG_RP_MSG_RECV_BITMAP]    = { .len = -1, .name = "RECV_BITMAP" },
     [MIG_RP_MSG_RESUME_ACK]     = { .len =  4, .name = "RESUME_ACK" },
     [MIG_RP_MSG_SWITCHOVER_ACK] = { .len =  0, .name = "SWITCHOVER_ACK" },
+    [MIG_RP_MSG_MONGO_PROGRESS] = { .len = MONGO_PROGRESS_MSG_LEN, .name = "MONGO_PROGRESS" },
     [MIG_RP_MSG_MAX]            = { .len = -1, .name = "MAX" },
 };
 
@@ -2648,6 +2670,35 @@ static void *source_return_path_thread(void *opaque)
             ms->switchover_acked = true;
             trace_source_return_path_thread_switchover_acked();
             break;
+
+        case MIG_RP_MSG_MONGO_PROGRESS:
+            /*
+             * 復元の肩代わり 段階 3: 移送先からの進み具合の報告(並びは migration.h の MONGO_PROGRESS_MSG_LEN)。
+             * ここでは受け取った値をしまうだけで、R・Bs は移送スレッドの mongo_offload_round(ram.c)で求める
+             */
+            for(int i = 0; i < MONGO_PROGRESS_POS_NUM ; i++) {
+                qatomic_set(&ms->mongo_dst_pos[i], ldl_be_p(buf + i * 4));
+            }
+            qatomic_set(&ms->mongo_dst_mono_ms, ldq_be_p(buf + MONGO_PROGRESS_POS_NUM * 4));
+            /* mongo_mono_ms() は ram.c の中だけなので、同じ時計(QEMU_CLOCK_REALTIME)を直接読む */
+            qatomic_set(&ms->mongo_progress_recv_mono_ms, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
+            /* 書くのはこのスレッドだけなので、読んで足して書くので足りる(移送スレッドは 0 かどうかだけを見る) */
+            qatomic_set(&ms->mongo_progress_count, ms->mongo_progress_count + 1);
+
+            /* 診断用: 最初の報告と、その後は 10 回に 1 回(100 ms ごとなら 1 秒に 1 回)出す。
+             * pos_sum は 16 個の位置の合計(表の行番号の合計なので、差だけに意味がある。Bs の確かめ用) */
+            if (ms->mongo_progress_count == 1 || ms->mongo_progress_count % 10 == 0) {
+                uint64_t pos_sum = 0;
+                for (int i = 0; i < MONGO_PROGRESS_POS_NUM; i++) {
+                    pos_sum += ms->mongo_dst_pos[i];
+                }
+                fprintf(stderr, "[MIG-INFO] mongo_progress n=%" PRIu64 " dst_mono_ms=%" PRId64
+                        " recv_mono_ms=%" PRId64 " pos_sum=%" PRIu64 "\n",
+                        ms->mongo_progress_count, ms->mongo_dst_mono_ms,
+                        ms->mongo_progress_recv_mono_ms, pos_sum);
+            }
+            break;
+
 
         default:
             break;
@@ -3081,6 +3132,11 @@ static void migration_completion(MigrationState *s)
         goto fail;
     }
 
+    /* 計測: 移送元が送り終えた時刻。return-path があると、この後で移送先の SHUT(移送先の VM の再開後、
+     * 提案手法では復元の完了待ちの後)を待つので、info migrate の total・downtime にその待ちが入る。
+     * return-path の有無で移送時間を比べるときは、こちらを使う */
+    fprintf(stderr, "[MIG-TIME] src_send_done %.3f\n", g_get_real_time() / 1e6);
+
     if (close_return_path_on_source(s)) {
         goto fail;
     }
@@ -3409,6 +3465,11 @@ static void migration_update_counters(MigrationState *s,
     transferred = current_bytes - s->iteration_initial_bytes;
     time_spent = current_time - s->iteration_start_time;
     bandwidth = (double)transferred / time_spent;
+
+    /* 復元の肩代わり 段階 2 の Bm: 帯域(バイト/ms)を秒あたりに直し、最大値を残す */
+    if (s->mongo_bw_max_bps < bandwidth * 1e3) {
+        s->mongo_bw_max_bps = bandwidth * 1e3;
+    }
 
     if (switchover_bw) {
         /*
