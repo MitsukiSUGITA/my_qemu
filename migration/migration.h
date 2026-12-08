@@ -52,7 +52,7 @@ typedef struct ThreadPool ThreadPool;
  * 並びは 各塊の位置(be32 × MONGO_PROGRESS_POS_NUM)→ 送った時の移送先の時刻(be64、移送先の mongo_mono_ms())。
  * MONGO_PROGRESS_POS_NUM は ram.c の PREFETCH_THREADS(移送先の復元の塊の数)と同じ値にする(ram.c で確かめる)
  */
-#define MONGO_PROGRESS_POS_NUM 16
+#define MONGO_PROGRESS_POS_NUM 48
 #define MONGO_PROGRESS_MSG_LEN (MONGO_PROGRESS_POS_NUM * 4 + 8)
 
 /*

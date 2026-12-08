@@ -227,7 +227,7 @@ volatile uint8_t *g_mongo_page_received = NULL; // ネットワーク受信保�
 static RAMBlock *g_mongo_ram_block = NULL;     // 状態の配列が表す RAMBlock (pc.ram)
 static uint64_t  g_mongo_page_count = 0;       // 状態の配列の要素数 = pc.ram のページ数
 volatile int g_prefetch_completed_count = 0;    // 完了したスレッド数
-#define PREFETCH_THREADS 16                     // 16並列でディスクを叩く
+#define PREFETCH_THREADS 48   /* 復元のコルーチンの数。16 → 48(2026-12-04): Bs 0.41 → 0.53(NFS のスレッド 8)/ 0.635(スレッド 32) GiB/s(inv 4.30・4.32)。return-path の報告の大きさ(× 4 + 8 バイト)が受け取り口の 512 バイトに収まるよう 126 以下 */
 QEMU_BUILD_BUG_ON(PREFETCH_THREADS != MONGO_PROGRESS_POS_NUM);   /* 進み具合の報告の位置の数(migration.h)と合わせる */
 
 /*
